@@ -1,5 +1,6 @@
 package com.example.directoriocontactocrisis
 
+import android.content.SharedPreferences
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
@@ -8,6 +9,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -33,7 +35,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.foundation.layout.RowScope   // para weight()
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -46,6 +47,15 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.example.directoriocontactocrisis.ui.theme.DirectorioContactoCrisisTheme
+import com.google.gson.Gson
+import com.google.gson.reflect.TypeToken
+
+// ----------------------------------------------------------
+//                    CONSTANTES / PERSISTENCIA
+// ----------------------------------------------------------
+
+private const val PREFS_NAME = "directorio_prefs"
+private const val KEY_USER_CONTACTS = "user_contacts"
 
 // ----------------------------------------------------------
 //                    MODELO DE DATOS
@@ -83,6 +93,14 @@ class MainActivity : ComponentActivity() {
     @OptIn(ExperimentalMaterial3Api::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        // Preferencias y Gson para persistencia
+        val sharedPrefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+        val gson = Gson()
+
+        // Cargar contactos de usuario guardados previamente
+        val contactosUsuarioIniciales = loadUserContacts(sharedPrefs, gson)
+
         setContent {
             DirectorioContactoCrisisTheme {
 
@@ -91,7 +109,13 @@ class MainActivity : ComponentActivity() {
                 val contactosPorDefecto = remember {
                     mutableStateListOf<Contacto>().apply { addAll(contactosDemo) }
                 }
-                val contactosUsuario = remember { mutableStateListOf<Contacto>() }
+                val contactosUsuario = remember {
+                    mutableStateListOf<Contacto>().apply { addAll(contactosUsuarioIniciales) }
+                }
+
+                fun guardarContactosUsuario() {
+                    saveUserContacts(sharedPrefs, gson, contactosUsuario.toList())
+                }
 
                 fun toggleFavorito(contacto: Contacto) {
                     val idxDef = contactosPorDefecto.indexOfFirst { it.numero == contacto.numero }
@@ -105,13 +129,15 @@ class MainActivity : ComponentActivity() {
                         val actual = contactosUsuario[idxUsr]
                         contactosUsuario[idxUsr] = actual.copy(esFavorito = !actual.esFavorito)
                     }
+
+                    guardarContactosUsuario()
                 }
 
                 NavHost(
                     navController = navController,
-                    startDestination = "sos"   // AHORA ARRANCAMOS EN LA PANTALLA SOS
+                    startDestination = "sos"   // Pantalla inicial: SOS
                 ) {
-                    // PANTALLA SOS (inicio)
+                    // PANTALLA SOS
                     composable("sos") {
                         SosScreen(
                             onIrADirectorio = { navController.navigate("lista") },
@@ -130,8 +156,8 @@ class MainActivity : ComponentActivity() {
                     // LISTA COMPLETA SIN FILTRO (modo calma)
                     composable("lista") {
                         DirectorioCrisisApp(
-                            contactosPorDefecto,
-                            contactosUsuario,
+                            contactosPorDefecto = contactosPorDefecto,
+                            contactosUsuario = contactosUsuario,
                             tipoSeleccionado = null,
                             onContactoClick = { navController.navigate("detalle/${it.numero}") },
                             onAddClick = { navController.navigate("agregar") },
@@ -146,8 +172,8 @@ class MainActivity : ComponentActivity() {
                     ) {
                         val tipo = TipoAyuda.valueOf(it.arguments?.getString("tipo")!!)
                         DirectorioCrisisApp(
-                            contactosPorDefecto,
-                            contactosUsuario,
+                            contactosPorDefecto = contactosPorDefecto,
+                            contactosUsuario = contactosUsuario,
                             tipoSeleccionado = tipo,
                             onContactoClick = { c -> navController.navigate("detalle/${c.numero}") },
                             onAddClick = { navController.navigate("agregar") },
@@ -155,7 +181,7 @@ class MainActivity : ComponentActivity() {
                         )
                     }
 
-                    // DETALLE / LLAMADA
+                    // DETALLE / LLAMADA + EDITAR / ELIMINAR
                     composable(
                         "detalle/{numero}",
                         arguments = listOf(navArgument("numero") { type = NavType.StringType })
@@ -164,8 +190,27 @@ class MainActivity : ComponentActivity() {
                         val contacto = (contactosPorDefecto + contactosUsuario)
                             .firstOrNull { c -> c.numero == numero }
 
+                        val esUsuario = contactosUsuario.any { c -> c.numero == numero }
+
                         if (contacto != null) {
-                            CallScreen(contacto) { navController.popBackStack() }
+                            CallScreen(
+                                contacto = contacto,
+                                esUsuario = esUsuario,
+                                onBack = { navController.popBackStack() },
+                                onEditar = { c ->
+                                    // solo permitimos editar contactos de usuario
+                                    if (esUsuario) {
+                                        navController.navigate("editar/${c.numero}")
+                                    }
+                                },
+                                onEliminar = { c ->
+                                    if (esUsuario) {
+                                        contactosUsuario.removeAll { it.numero == c.numero }
+                                        guardarContactosUsuario()
+                                        navController.popBackStack() // Volver atrás después de eliminar
+                                    }
+                                }
+                            )
                         }
                     }
 
@@ -174,10 +219,38 @@ class MainActivity : ComponentActivity() {
                         AddContactScreen(
                             onGuardar = { nuevo ->
                                 contactosUsuario.add(nuevo)
+                                guardarContactosUsuario()
                                 navController.popBackStack()
                             },
                             onCancelar = { navController.popBackStack() }
                         )
+                    }
+
+                    // EDITAR CONTACTO (solo usuario)
+                    composable(
+                        "editar/{numero}",
+                        arguments = listOf(navArgument("numero") { type = NavType.StringType })
+                    ) {
+                        val numero = it.arguments?.getString("numero")!!
+                        val contactoInicial = contactosUsuario.firstOrNull { c -> c.numero == numero }
+
+                        if (contactoInicial != null) {
+                            AddContactScreen(
+                                contactoInicial = contactoInicial,
+                                onGuardar = { actualizado ->
+                                    val idx = contactosUsuario.indexOfFirst { c -> c.numero == contactoInicial.numero }
+                                    if (idx != -1) {
+                                        contactosUsuario[idx] = actualizado
+                                        guardarContactosUsuario()
+                                    }
+                                    navController.popBackStack()
+                                },
+                                onCancelar = { navController.popBackStack() }
+                            )
+                        } else {
+                            // Si no se encuentra, simplemente volvemos atrás
+                            navController.popBackStack()
+                        }
                     }
                 }
             }
@@ -186,7 +259,26 @@ class MainActivity : ComponentActivity() {
 }
 
 // ----------------------------------------------------------
-//                  PANTALLA SOS (NUEVA)
+//               FUNCIONES DE PERSISTENCIA
+// ----------------------------------------------------------
+
+private fun loadUserContacts(prefs: SharedPreferences, gson: Gson): List<Contacto> {
+    val json = prefs.getString(KEY_USER_CONTACTS, null) ?: return emptyList()
+    return try {
+        val type = object : TypeToken<List<Contacto>>() {}.type
+        gson.fromJson<List<Contacto>>(json, type) ?: emptyList()
+    } catch (e: Exception) {
+        emptyList()
+    }
+}
+
+private fun saveUserContacts(prefs: SharedPreferences, gson: Gson, contactos: List<Contacto>) {
+    val json = gson.toJson(contactos)
+    prefs.edit().putString(KEY_USER_CONTACTS, json).apply()
+}
+
+// ----------------------------------------------------------
+//                  PANTALLA SOS
 // ----------------------------------------------------------
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -227,9 +319,7 @@ fun SosScreen(
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             // Parte superior: botón grande SOS
-            Column(
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Text(
                     text = "Modo emergencia",
                     style = MaterialTheme.typography.titleMedium,
@@ -238,7 +328,6 @@ fun SosScreen(
                 Spacer(Modifier.height(16.dp))
                 Button(
                     onClick = {
-                        // Por defecto, podrías dirigir a contactos de seguridad
                         onAyudaSeguridad()
                         Toast.makeText(
                             context,
@@ -259,9 +348,7 @@ fun SosScreen(
             }
 
             // Parte media: tipo de ayuda
-            Column(
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Text(
                     text = "Elige el tipo de ayuda",
                     style = MaterialTheme.typography.titleSmall,
@@ -291,9 +378,7 @@ fun SosScreen(
             }
 
             // Parte inferior: acceso a modo calma
-            Column(
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Text(
                     text = "Modo calma",
                     style = MaterialTheme.typography.titleSmall,
@@ -355,7 +440,7 @@ fun DirectorioCrisisApp(
         },
         floatingActionButton = {
             FloatingActionButton(onClick = onAddClick) {
-                Icon(Icons.Default.Add, "Agregar")
+                Icon(Icons.Default.Add, contentDescription = "Agregar")
             }
         }
     ) { padding ->
@@ -370,9 +455,16 @@ fun DirectorioCrisisApp(
                 item { SectionHeader("Favoritos") }
                 items(favoritos) { c ->
                     ContactoCard(
-                        c,
-                        { onContactoClick(c) },
-                        { onToggleFavorito(c) }
+                        contacto = c,
+                        onClick = {
+                            Toast.makeText(
+                                context,
+                                "Abriendo detalles de ${c.titulo}",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                            onContactoClick(c)
+                        },
+                        onToggleFavorito = { onToggleFavorito(c) }
                     )
                 }
                 item { Spacer(Modifier.height(24.dp)) }
@@ -380,7 +472,18 @@ fun DirectorioCrisisApp(
 
             item { SectionHeader("Por defecto") }
             items(defecto.filter { !it.esFavorito }) { c ->
-                ContactoCard(c, { onContactoClick(c) }, { onToggleFavorito(c) })
+                ContactoCard(
+                    contacto = c,
+                    onClick = {
+                        Toast.makeText(
+                            context,
+                            "Abriendo detalles de ${c.titulo}",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        onContactoClick(c)
+                    },
+                    onToggleFavorito = { onToggleFavorito(c) }
+                )
             }
 
             item { Spacer(Modifier.height(24.dp)) }
@@ -390,7 +493,18 @@ fun DirectorioCrisisApp(
 
             if (usuarioSinFav.isNotEmpty()) {
                 items(usuarioSinFav) { c ->
-                    ContactoCard(c, { onContactoClick(c) }, { onToggleFavorito(c) })
+                    ContactoCard(
+                        contacto = c,
+                        onClick = {
+                            Toast.makeText(
+                                context,
+                                "Abriendo detalles de ${c.titulo}",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                            onContactoClick(c)
+                        },
+                        onToggleFavorito = { onToggleFavorito(c) }
+                    )
                 }
             } else {
                 item {
@@ -403,10 +517,6 @@ fun DirectorioCrisisApp(
         }
     }
 }
-
-// ----------------------------------------------------------
-//               ELEMENTOS DE UI (CARD, CHIPS)
-// ----------------------------------------------------------
 
 @Composable
 fun SectionHeader(texto: String) {
@@ -424,7 +534,11 @@ fun CategoryChip(tipo: TipoAyuda) {
         TipoAyuda.SEGURIDAD -> "Seguridad"
         TipoAyuda.EMOCIONAL -> "Emocional"
     }
-    Text(label, style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(start = 8.dp))
+    Text(
+        label,
+        style = MaterialTheme.typography.labelSmall,
+        modifier = Modifier.padding(start = 8.dp)
+    )
 }
 
 @Composable
@@ -441,9 +555,12 @@ fun ContactoCard(
         elevation = CardDefaults.cardElevation(4.dp),
         colors = CardDefaults.cardColors(MaterialTheme.colorScheme.primaryContainer)
     ) {
-        Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            Modifier.padding(16.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
 
-            Icon(Icons.Default.Phone, "Teléfono", modifier = Modifier.size(40.dp))
+            Icon(Icons.Default.Phone, contentDescription = "Teléfono", modifier = Modifier.size(40.dp))
 
             Spacer(Modifier.width(16.dp))
 
@@ -482,7 +599,13 @@ fun ContactoCard(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun CallScreen(contacto: Contacto, onBack: () -> Unit) {
+fun CallScreen(
+    contacto: Contacto,
+    esUsuario: Boolean,
+    onBack: () -> Unit,
+    onEditar: (Contacto) -> Unit,
+    onEliminar: (Contacto) -> Unit
+) {
     val ctx = LocalContext.current
 
     Scaffold(
@@ -492,7 +615,7 @@ fun CallScreen(contacto: Contacto, onBack: () -> Unit) {
                 navigationIcon = {
                     Icon(
                         Icons.Default.ArrowBack,
-                        "Volver",
+                        contentDescription = "Volver",
                         modifier = Modifier
                             .padding(start = 16.dp)
                             .clickable { onBack() }
@@ -528,39 +651,65 @@ fun CallScreen(contacto: Contacto, onBack: () -> Unit) {
                 },
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Icon(Icons.Default.Phone, "Llamar")
+                Icon(Icons.Default.Phone, contentDescription = "Llamar")
                 Spacer(Modifier.width(8.dp))
                 Text("Llamar ahora")
+            }
+
+            if (esUsuario) {
+                Spacer(Modifier.height(24.dp))
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Button(
+                        onClick = { onEditar(contacto) },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Editar contacto")
+                    }
+                    Button(
+                        onClick = { onEliminar(contacto) },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Eliminar")
+                    }
+                }
             }
         }
     }
 }
 
 // ----------------------------------------------------------
-//                  AGREGAR CONTACTO
+//                  AGREGAR / EDITAR CONTACTO
 // ----------------------------------------------------------
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AddContactScreen(
     onGuardar: (Contacto) -> Unit,
-    onCancelar: () -> Unit
+    onCancelar: () -> Unit,
+    contactoInicial: Contacto? = null
 ) {
     val ctx = LocalContext.current
 
-    val (titulo, setTitulo) = remember { mutableStateOf("") }
-    val (numero, setNumero) = remember { mutableStateOf("") }
-    val (descripcion, setDescripcion) = remember { mutableStateOf("") }
-    val (tipoSeleccionado, setTipoSeleccionado) = remember { mutableStateOf(TipoAyuda.MEDICA) }
+    val esEdicion = contactoInicial != null
+
+    val (titulo, setTitulo) = remember { mutableStateOf(contactoInicial?.titulo ?: "") }
+    val (numero, setNumero) = remember { mutableStateOf(contactoInicial?.numero ?: "") }
+    val (descripcion, setDescripcion) = remember { mutableStateOf(contactoInicial?.descripcion ?: "") }
+    val (tipoSeleccionado, setTipoSeleccionado) = remember {
+        mutableStateOf(contactoInicial?.tipo ?: TipoAyuda.MEDICA)
+    }
 
     Scaffold(
         topBar = {
             CenterAlignedTopAppBar(
-                title = { Text("Nuevo contacto") },
+                title = { Text(if (esEdicion) "Editar contacto" else "Nuevo contacto") },
                 navigationIcon = {
                     Icon(
                         Icons.Default.ArrowBack,
-                        "Volver",
+                        contentDescription = "Volver",
                         modifier = Modifier
                             .padding(start = 16.dp)
                             .clickable { onCancelar() }
@@ -575,7 +724,6 @@ fun AddContactScreen(
                 .padding(padding)
                 .padding(24.dp)
                 .fillMaxSize(),
-
             verticalArrangement = Arrangement.Top,
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
@@ -628,17 +776,31 @@ fun AddContactScreen(
                 Button(
                     onClick = {
                         if (titulo.isBlank() || numero.isBlank()) {
-                            Toast.makeText(ctx, "Título y número obligatorios", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(
+                                ctx,
+                                "Título y número obligatorios",
+                                Toast.LENGTH_SHORT
+                            ).show()
                             return@Button
                         }
-                        onGuardar(
-                            Contacto(
-                                titulo.trim(),
-                                numero.trim(),
-                                descripcion.trim(),
-                                tipoSeleccionado
+
+                        val nuevo = if (contactoInicial != null) {
+                            contactoInicial.copy(
+                                titulo = titulo.trim(),
+                                numero = numero.trim(),
+                                descripcion = descripcion.trim(),
+                                tipo = tipoSeleccionado
                             )
-                        )
+                        } else {
+                            Contacto(
+                                titulo = titulo.trim(),
+                                numero = numero.trim(),
+                                descripcion = descripcion.trim(),
+                                tipo = tipoSeleccionado
+                            )
+                        }
+
+                        onGuardar(nuevo)
                     },
                     modifier = Modifier.weight(1f)
                 ) {
@@ -656,10 +818,7 @@ fun AddContactScreen(
     }
 }
 
-// ----------------------------------------------------------
-//         SELECTOR DE TIPO DE AYUDA (CORREGIDO)
-// ----------------------------------------------------------
-
+// Selector de tipo de ayuda (con weight corregido)
 @Composable
 fun RowScope.TipoAyudaOption(
     label: String,
@@ -679,10 +838,12 @@ fun RowScope.TipoAyudaOption(
 }
 
 // ----------------------------------------------------------
+//                      PREVIEW BÁSICO
+// ----------------------------------------------------------
 
 @Preview(showBackground = true)
 @Composable
-fun PreviewAll() {
+fun PreviewDirectorio() {
     DirectorioContactoCrisisTheme {
         DirectorioCrisisApp(
             contactosPorDefecto = contactosDemo,
@@ -694,3 +855,4 @@ fun PreviewAll() {
         )
     }
 }
+
